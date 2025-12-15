@@ -3,69 +3,11 @@ const express = require('express');
 const User = require('../models/User');
 const Progress = require('../models/Progress');
 const { authenticate } = require('../middleware/auth');
-const upload = require("../middleware/upload");
-const cloudinary = require("../config/cloudinary");
 
 const router = express.Router();
 
 // All routes require authentication
 router.use(authenticate);
-
-// @route   POST /api/user/upload-avatar
-// @desc    Upload avatar image to Cloudinary and save URL
-// @access  Private
-router.post('/upload-avatar', upload.single('avatar'), async (req, res) => {
-  try {
-    if (!req.file) {
-      return res.status(400).json({
-        success: false,
-        message: 'No file uploaded',
-      });
-    }
-
-    // Wrap upload_stream in a Promise so we can await it
-    const cloudinaryResult = await new Promise((resolve, reject) => {
-      const stream = cloudinary.uploader.upload_stream(
-        {
-          folder: 'user_avatars',
-          resource_type: 'image',
-        },
-        (error, result) => {
-          if (error) return reject(error);
-          resolve(result);
-        }
-      );
-
-      stream.end(req.file.buffer);
-    });
-
-    // Save avatar URL to user
-    const user = await User.findById(req.userId);
-
-    if (!user) {
-      return res.status(404).json({
-        success: false,
-        message: 'User not found',
-      });
-    }
-
-    user.avatar = cloudinaryResult.secure_url;
-    await user.save();
-
-    return res.json({
-      success: true,
-      message: 'Avatar uploaded successfully',
-      avatarUrl: cloudinaryResult.secure_url,
-    });
-  } catch (error) {
-    console.error('Upload avatar error:', error);
-    return res.status(500).json({
-      success: false,
-      message: 'Error uploading avatar',
-    });
-  }
-});
-
 
 // @route   GET /api/user/profile
 // @desc    Get user profile
@@ -117,7 +59,6 @@ router.put('/profile', async (req, res) => {
       });
     }
 
-    // Update fields if provided
     if (name) user.name = name;
     if (avatar !== undefined) user.avatar = avatar;
 
@@ -142,10 +83,18 @@ router.put('/profile', async (req, res) => {
   }
 });
 
+// ----------------------------------------------------
+// DELETE (Email/password) — block Google users here
+// ----------------------------------------------------
 // @route   DELETE /api/user/account
-// @desc    Delete user account
+// @desc    Delete user account (email/password users)
+// @access  Private
+// @route   DELETE /api/user/account
+// @desc    Delete user account (email/password users)
 // @access  Private
 router.delete('/account', async (req, res) => {
+  const session = await User.startSession();
+
   try {
     const { password } = req.body;
 
@@ -156,9 +105,13 @@ router.delete('/account', async (req, res) => {
       });
     }
 
-    const user = await User.findById(req.userId);
+    session.startTransaction();
+
+    // Load user WITH password for compare
+    const user = await User.findById(req.userId).session(session);
 
     if (!user) {
+      await session.abortTransaction();
       return res.status(404).json({
         success: false,
         message: 'User not found',
@@ -168,29 +121,40 @@ router.delete('/account', async (req, res) => {
     // Verify password
     const isMatch = await user.comparePassword(password);
     if (!isMatch) {
+      await session.abortTransaction();
       return res.status(401).json({
         success: false,
         message: 'Invalid password',
       });
     }
 
-    // Delete user's progress
-    await Progress.deleteOne({ userId: req.userId });
+    // Delete all user's progress
+    await Progress.deleteMany({ userId: req.userId }).session(session);
 
     // Delete user
-    await User.findByIdAndDelete(req.userId);
+    await User.deleteOne({ _id: req.userId }).session(session);
 
-    res.json({
+    await session.commitTransaction();
+
+    return res.json({
       success: true,
       message: 'Account deleted successfully',
     });
   } catch (error) {
     console.error('Delete account error:', error);
-    res.status(500).json({
+    try {
+      await session.abortTransaction();
+    } catch { }
+
+    return res.status(500).json({
       success: false,
       message: 'Error deleting account',
+      error: process.env.NODE_ENV === 'development' ? error.message : undefined,
     });
+  } finally {
+    session.endSession();
   }
 });
+
 
 module.exports = router;
